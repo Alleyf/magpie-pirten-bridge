@@ -36,14 +36,44 @@ afterAll(() => {
 
 describe('loopback login UI and API', () => {
   test('serves login page with strict CSP and no embedded secrets', async () => {
-    const r = await fetch(base + '/');
+    const r = await fetch(base + '/?uiOrigin=' + encodeURIComponent(base));
     expect(r.status).toBe(200);
-    expect(r.headers.get('content-security-policy')).toContain("connect-src 'self'");
+    const csp = r.headers.get('content-security-policy') || '';
+    expect(csp).toContain('connect-src ' + base);
+    expect(csp).not.toContain("'self'");
+    expect(r.headers.get('x-frame-options')).toBeNull();
     const html = await r.text();
     expect(html).toContain('人工登录');
+    expect(html).toContain('name="bridge-token"');
     expect(html).not.toContain(KEY);
     const js = await fetch(base + '/service.js');
     expect(js.status).toBe(200);
+  });
+
+  test('sandboxed iframe (Origin: null) can read status but cannot mutate without page token', async () => {
+    const opts = { headers: { origin: 'null' } };
+    const status = await fetch(base + '/_pirten-bridge/auth/status', opts);
+    expect(status.status).toBe(200);
+    expect(status.headers.get('access-control-allow-origin')).toBe('null');
+    const denied = await fetch(base + '/_pirten-bridge/settings', {
+      method: 'POST', headers: { 'content-type': 'application/json', origin: 'null' },
+      body: JSON.stringify({ consoleUrl: 'https://example.org' }),
+    });
+    expect(denied.status).toBe(403);
+    const preflight = await fetch(base + '/_pirten-bridge/settings', {
+      method: 'OPTIONS', headers: { origin: 'null' },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get('access-control-allow-headers')).toContain('x-bridge-token');
+    const html = await (await fetch(base + '/')).text();
+    const token = html.match(/name="bridge-token" content="([a-f0-9]+)"/)?.[1];
+    expect(token).toBeTruthy();
+    const allowed = await fetch(base + '/_pirten-bridge/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'null', 'x-bridge-token': token },
+      body: JSON.stringify({ consoleUrl: 'https://example.org' }),
+    });
+    expect(allowed.status).toBe(200);
   });
 
   test('chat is blocked until manual login', async () => {

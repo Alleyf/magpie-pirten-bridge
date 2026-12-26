@@ -1,4 +1,8 @@
 const $ = (id) => document.getElementById(id);
+// Magpie embeds this page in a sandboxed iframe with an opaque origin (Origin: null).
+// The per-server token authorizes local settings/login calls from that frame.
+const TOKEN = document.querySelector('meta[name="bridge-token"]')?.content || '';
+const headers = (extra = {}) => ({ ...extra, 'x-bridge-token': TOKEN });
 const setMsg = (id, text, kind = '') => {
   const el = $(id);
   el.textContent = text;
@@ -60,7 +64,7 @@ $('login-form').addEventListener('submit', async (e) => {
   try {
     const res = await fetch('/_pirten-bridge/auth/login', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: headers({ 'content-type': 'application/json' }),
       body: JSON.stringify({
         apiKey: $('api-key').value.trim(),
         baseUrl: $('base-url').value.trim(),
@@ -80,7 +84,7 @@ $('login-form').addEventListener('submit', async (e) => {
 
 $('logout').addEventListener('click', async () => {
   try {
-    const res = await fetch('/_pirten-bridge/auth/logout', { method: 'DELETE' });
+    const res = await fetch('/_pirten-bridge/auth/logout', { method: 'DELETE', headers: headers() });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     setMsg('login-msg', '已清除本机保存的凭据。', 'ok');
     await refresh();
@@ -104,7 +108,7 @@ $('settings-form').addEventListener('submit', async (e) => {
   try {
     const res = await fetch('/_pirten-bridge/settings', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: headers({ 'content-type': 'application/json' }),
       body: JSON.stringify({
         codexCli: $('codex-cli').value.trim(),
         nodeBin: $('node-bin').value.trim(),

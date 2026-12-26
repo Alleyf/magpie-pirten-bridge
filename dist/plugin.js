@@ -26,7 +26,7 @@ import {
 import { HARD_RULES, QUALITY_HINT, RESUME_GUARD, assertRulesIntact } from '../lib/rules.mjs';
 
 const PROTOCOL = 2;
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const PKG_ROOT = join(import.meta.dir, '..');
 const PAGE_DIR = join(PKG_ROOT, 'page');
 
@@ -394,25 +394,49 @@ function prepare(req, body) {
   };
 }
 
+// Magpie plugin pages live in a sandboxed iframe with an opaque origin
+// (Origin: null). The HTML page carries a per-server token, so mutations from
+// that frame require the token while arbitrary cross-origin sites still fail.
+const PAGE_TOKEN = Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => b.toString(16).padStart(2, '0')).join('');
+const PAGE_TOKEN_HEADER = 'x-bridge-token';
+
+function allowedOrigins() {
+  const port = server?.port || cfg.port || 4399;
+  return new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`]);
+}
+
+function browserOriginOK(req) {
+  const origin = req?.headers?.get?.('origin');
+  return !origin || origin === 'null' || allowedOrigins().has(origin);
+}
+
 function assertSameOrigin(req) {
   const origin = req.headers.get('origin');
   if (!origin) return; // local CLI / curl without browser Origin
-  const host = req.headers.get('host') || `127.0.0.1:${cfg.port}`;
-  if (origin !== `http://${host}` && origin !== `https://${host}`) {
-    const err = new Error('cross-origin mutation rejected');
-    err.status = 403;
-    err.code = 'forbidden_origin';
-    throw err;
-  }
+  const host = String(req.headers.get('host') || '').toLowerCase();
+  const loopback = allowedOrigins().has(`http://${host}`);
+  if (origin === 'null' && loopback && req.headers.get(PAGE_TOKEN_HEADER) === PAGE_TOKEN) return;
+  if (loopback && (origin === `http://${host}` || origin === `https://${host}`)) return;
+  const err = new Error('cross-origin mutation rejected');
+  err.status = 403;
+  err.code = 'forbidden_origin';
+  throw err;
 }
 
-function securityHeaders() {
-  return {
+function securityHeaders(req) {
+  const headers = {
     'cache-control': 'no-store',
     'referrer-policy': 'no-referrer',
     'x-content-type-options': 'nosniff',
-    'x-frame-options': 'SAMEORIGIN',
   };
+  const origin = req?.headers?.get?.('origin');
+  if (browserOriginOK(req) && origin) {
+    headers.vary = 'Origin';
+    headers['access-control-allow-origin'] = origin;
+    headers['access-control-allow-headers'] = `content-type, ${PAGE_TOKEN_HEADER}`;
+    headers['access-control-allow-methods'] = 'GET, POST, DELETE, OPTIONS';
+  }
+  return headers;
 }
 
 async function handleChat(req, body) {
@@ -439,7 +463,7 @@ async function handleChat(req, body) {
         }
       },
     });
-    return new Response(stream, { headers: { ...sseHeaders(), ...securityHeaders() } });
+    return new Response(stream, { headers: { ...sseHeaders(), ...securityHeaders(req) } });
   }
   const text = await runCodex(prompt, key, cwd, credential);
   return Response.json({
@@ -449,7 +473,7 @@ async function handleChat(req, body) {
     model,
     choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
     usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
-  }, { headers: securityHeaders() });
+  }, { headers: securityHeaders(req) });
 }
 
 async function handleResponses(req, body) {
@@ -464,7 +488,7 @@ async function handleResponses(req, body) {
     model,
     output: [{ id: 'msg_1', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text }] }],
     usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
-  }, { headers: securityHeaders() });
+  }, { headers: securityHeaders(req) });
 }
 
 function catalog() {
@@ -510,9 +534,19 @@ async function fetchHandler(req) {
     const status = e?.status === 429 ? 429 : e?.status === 401 ? 401 : e?.status === 403 ? 403 : e?.status === 400 ? 400 : e?.status === 502 ? 502 : e?.status === 503 ? 503 : 500;
     return Response.json(
       { error: { message: redact(String(e?.message || e)), type: e?.code || 'server_error' } },
-      { status, headers: securityHeaders() },
+      { status, headers: securityHeaders(req) },
     );
   }
+}
+
+function validatedUiOrigin(value) {
+  if (!value) return '';
+  try {
+    const u = new URL(value);
+    if ((u.protocol === 'http:' || u.protocol === 'https:') && u.origin === value
+        && !u.username && !u.password) return u.origin;
+  } catch {}
+  return '';
 }
 
 async function servePage(file, req, contentType) {
@@ -520,11 +554,20 @@ async function servePage(file, req, contentType) {
   let html = readFileSync(join(PAGE_DIR, file), 'utf8');
   html = html.replace('__THEME__', url.searchParams.get('theme') === 'dark' ? 'dark' : 'light');
   html = html.replace('__LANG__', /^zh/i.test(url.searchParams.get('lang') || 'zh') ? 'zh' : 'en');
+  html = html.replaceAll('__BRIDGE_TOKEN__', PAGE_TOKEN);
+  // An opaque iframe cannot match 'self'; allow only loopback service origins
+  // plus the concrete uiOrigin supplied by the host when opening the page.
+  const sources = [...allowedOrigins()];
+  const ui = validatedUiOrigin(url.searchParams.get('uiOrigin'));
+  if (ui) sources.push(ui);
+  const allow = [...new Set(sources)].join(' ');
   return new Response(html, {
     headers: {
       'content-type': contentType,
-      'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'self'; form-action 'self'",
-      ...securityHeaders(),
+      'cache-control': 'no-store',
+      'referrer-policy': 'no-referrer',
+      'x-content-type-options': 'nosniff',
+      'content-security-policy': `default-src 'none'; script-src ${allow}; style-src ${allow} 'unsafe-inline'; connect-src ${allow}; img-src ${allow} data:; form-action ${allow}; base-uri 'none'`,
     },
   });
 }
@@ -533,26 +576,30 @@ async function route(req) {
   const url = new URL(req.url);
   const p = url.pathname;
 
+  if (req.method === 'OPTIONS' && browserOriginOK(req)) {
+    return new Response(null, { status: 204, headers: securityHeaders(req) });
+  }
+
   // Loopback login / settings UI (also the iframe target for Magpie plugin page).
   if (req.method === 'GET' && (p === '/' || p === '/index.html')) return servePage('service.html', req, 'text/html; charset=utf-8');
   if (req.method === 'GET' && p === '/service.js') return servePage('service.js', req, 'text/javascript; charset=utf-8');
   if (req.method === 'GET' && p === '/service.css') return servePage('service.css', req, 'text/css; charset=utf-8');
 
   if (req.method === 'GET' && (p === '/_pirten-bridge/health' || p === '/health')) {
-    return Response.json(health(), { headers: securityHeaders() });
+    return Response.json(health(), { headers: securityHeaders(req) });
   }
   if (req.method === 'GET' && p === '/_pirten-bridge/drain') {
     const safe = activeRuns === 0 && Date.now() >= cooldownUntil;
     return Response.json(
       { safe_to_restart: safe, active_runs: activeRuns, cooldown_sec: Math.max(0, Math.ceil((cooldownUntil - Date.now()) / 1000)) },
-      { status: safe ? 200 : 409, headers: securityHeaders() },
+      { status: safe ? 200 : 409, headers: securityHeaders(req) },
     );
   }
   if (req.method === 'GET' && p === '/_pirten-bridge/rules') {
-    return Response.json({ version: VERSION, integrity: assertRulesIntact(), rules: HARD_RULES }, { headers: securityHeaders() });
+    return Response.json({ version: VERSION, integrity: assertRulesIntact(), rules: HARD_RULES }, { headers: securityHeaders(req) });
   }
   if (req.method === 'GET' && p === '/_pirten-bridge/auth/status') {
-    return Response.json(authStatus(cfg), { headers: securityHeaders() });
+    return Response.json(authStatus(cfg), { headers: securityHeaders(req) });
   }
   if (req.method === 'POST' && p === '/_pirten-bridge/auth/login') {
     assertSameOrigin(req);
@@ -574,22 +621,22 @@ async function route(req) {
     const result = await login({ apiKey: String(body.apiKey || ''), baseUrl: cfg.baseUrl, model: cfg.model });
     log(`LOGIN ok keyHint=${result.keyHint} encryption=${result.encryption} baseUrl=${result.baseUrl}`);
     cooldownUntil = 0;
-    return Response.json({ ...result, settings: publicSettings(cfg, safeCodex()) }, { headers: securityHeaders() });
+    return Response.json({ ...result, settings: publicSettings(cfg, safeCodex()) }, { headers: securityHeaders(req) });
   }
   if (req.method === 'DELETE' && p === '/_pirten-bridge/auth/logout') {
     assertSameOrigin(req);
     const out = logout();
     log('LOGOUT');
-    return Response.json(out, { headers: securityHeaders() });
+    return Response.json(out, { headers: securityHeaders(req) });
   }
   if (req.method === 'POST' && p === '/_pirten-bridge/settings') {
     assertSameOrigin(req);
     const body = await req.json();
     cfg = saveConfig(body);
-    return Response.json({ ok: true, settings: publicSettings(cfg, safeCodex()), auth: authStatus(cfg) }, { headers: securityHeaders() });
+    return Response.json({ ok: true, settings: publicSettings(cfg, safeCodex()), auth: authStatus(cfg) }, { headers: securityHeaders(req) });
   }
   if (req.method === 'GET' && (p === '/v1/models' || p === '/models')) {
-    return Response.json(catalog(), { headers: securityHeaders() });
+    return Response.json(catalog(), { headers: securityHeaders(req) });
   }
   if (req.method === 'POST' && (p === '/v1/chat/completions' || p === '/chat/completions')) {
     return handleChat(req, await req.json());
@@ -597,7 +644,7 @@ async function route(req) {
   if (req.method === 'POST' && (p === '/v1/responses' || p === '/responses')) {
     return handleResponses(req, await req.json());
   }
-  return Response.json({ error: { message: `not found: ${req.method} ${p}`, type: 'invalid_request_error' } }, { status: 404, headers: securityHeaders() });
+  return Response.json({ error: { message: `not found: ${req.method} ${p}`, type: 'invalid_request_error' } }, { status: 404, headers: securityHeaders(req) });
 }
 
 function safeCodex() {
