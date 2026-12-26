@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="__THEME__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pirten Bridge · 登录与设置</title>
+<link rel="stylesheet" href="/service.css">
+</head>
+<body>
+<main class="wrap">
+  <header>
+    <div>
+      <h1>Pirten Bridge <span class="ver" id="version">…</span></h1>
+      <p class="sub">通过官方 Codex CLI 接入 Pirten；人工登录一次，密钥仅存本机用户凭据库。</p>
+    </div>
+    <span class="badge" id="auth-badge">检查中…</span>
+  </header>
+
+  <section class="card">
+    <h2>1 · 人工登录获取 API Key</h2>
+    <ol class="steps">
+      <li>在你获取 Pirten API Key 的官方控制台手动登录账号，创建或复制 <code>PIRTEN_API_KEY</code>。</li>
+      <li>把密钥粘贴到下方并点「登录并验证」；本服务会先向 <code>/v1/models</code> 校验有效性，再保存到本机凭据库。</li>
+      <li>登录成功后即可在 Magpie 中正常使用；换机器或换账号只需重新登录一次。</li>
+    </ol>
+    <form id="login-form" autocomplete="off">
+      <label>API Key
+        <input id="api-key" name="apiKey" type="password" placeholder="粘贴 Pirten API Key（仅提交一次，不会回显）" autocomplete="off" spellcheck="false" required>
+      </label>
+      <div class="row">
+        <label>API 地址 <input id="base-url" name="baseUrl" type="url" spellcheck="false"></label>
+        <label>模型 <input id="model" name="model" type="text" spellcheck="false"></label>
+      </div>
+      <div class="row">
+        <label>控制台地址（可选，便于打开） <input id="console-url" name="consoleUrl" type="url" placeholder="https://…"></label>
+      </div>
+      <div class="actions">
+        <button type="submit" class="primary">登录并验证</button>
+        <button type="button" id="open-console">打开控制台</button>
+        <button type="button" id="logout" class="ghost">退出登录</button>
+      </div>
+    </form>
+    <p class="msg" id="login-msg" aria-live="polite"></p>
+    <p class="hint" id="credential-info"></p>
+  </section>
+
+  <section class="card">
+    <h2>2 · 运行环境</h2>
+    <form id="settings-form" autocomplete="off">
+      <div class="row">
+        <label>Codex CLI 路径（留空自动发现） <input id="codex-cli" type="text" placeholder="自动发现"></label>
+        <label>Node 路径（留空自动发现） <input id="node-bin" type="text" placeholder="自动发现"></label>
+      </div>
+      <div class="row">
+        <label>隔离 CODEX_HOME <input id="codex-home" type="text"></label>
+        <label>工作目录 <input id="cwd" type="text"></label>
+      </div>
+      <div class="actions"><button type="submit">保存环境设置</button></div>
+    </form>
+    <p class="msg" id="settings-msg" aria-live="polite"></p>
+    <pre class="diag" id="diag">加载中…</pre>
+  </section>
+
+  <section class="card">
+    <h2>3 · 内置高质量长对话硬规则（不可关闭）</h2>
+    <ul class="rules" id="rules"><li>加载中…</li></ul>
+  </section>
+</main>
+<script src="/service.js"></script>
+</body>
+</html>

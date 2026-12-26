@@ -1,0 +1,32 @@
+{
+  "name": "magpie-pirten-bridge",
+  "version": "1.0.0",
+  "description": "Magpie provider bridge for the Pirten Developer Program via official Codex CLI, with manual sign-in and enforced long-conversation quality rules.",
+  "type": "module",
+  "license": "MIT",
+  "main": "dist/plugin.js",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Alleyf/magpie-pirten-bridge.git"
+  },
+  "keywords": ["magpie", "provider", "pirten", "codex", "auth", "bridge"],
+  "files": ["dist", "lib", "page", "README.md", "LICENSE"],
+  "engines": { "bun": ">=1.4.2" },
+  "os": ["win32", "darwin", "linux"],
+  "magpie": {
+    "name": "Pirten Bridge",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3A9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMTY4NzdkIiBzdHJva2Utd2lkdGg9IjEuNiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48Y2lyY2xlIGN4PSIxMiIgY3k9IjEyIiByPSI5Ii8+PHBhdGggZD0iTTggMTJoOE0xMiA4djgiLz48L3N2Zz4K",
+    "page": {
+      "title": "Pirten Bridge",
+      "titles": { "zh": "Pirten 桥接登录", "zh-TW": "Pirten 橋接登入", "en": "Pirten Bridge Sign-in" },
+      "file": "page/index.html",
+      "service": { "port": 4399, "option": "port" }
+    },
+    "options": { "port": 4399 },
+    "permissions": []
+  },
+  "scripts": {
+    "start": "bun dist/plugin.js",
+    "test": "bun test"
+  }
+}

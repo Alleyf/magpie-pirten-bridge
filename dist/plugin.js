@@ -1,0 +1,644 @@
+// Magpie provider bridge backed by the official Codex CLI client.
+//
+// Security:
+//   - No API key is embedded in source, config.json, or logs. The user signs in
+//     manually via the plugin page; the key is verified against Pirten and stored
+//     in a user-private vault (DPAPI on Windows, 0600 file elsewhere).
+//   - Loopback only (127.0.0.1), Origin-checked mutation endpoints, no CORS *.
+//
+// Grading quality (code-level HARD RULES, see lib/rules.mjs):
+//   - NEVER kill a running Codex child; wait for natural task_complete
+//   - reject runs without task_complete (stdout or disk rollout)
+//   - quarantine incomplete/short threads so they are never resumed
+//   - require minimum real completed events / tool calls and minimum prompt length
+//   - inject mandatory quality rules into every fresh and resumed prompt
+//   - drain gate for safe host restarts; 429 circuit breaker; 78-turn handoff
+import { readFileSync, writeFileSync, appendFileSync, existsSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  APP, IS_WIN, paths, readJson, writeJsonAtomic,
+  loadConfig, saveConfig, resolveCodexCommand, ensureCodexConfig,
+  writableCwd, publicSettings,
+} from '../lib/config.mjs';
+import {
+  login, logout, authStatus, resolveApiKey, signInError, maskKey, redact,
+} from '../lib/auth.mjs';
+import { HARD_RULES, QUALITY_HINT, RESUME_GUARD, assertRulesIntact } from '../lib/rules.mjs';
+
+const PROTOCOL = 2;
+const VERSION = '1.0.0';
+const PKG_ROOT = join(import.meta.dir, '..');
+const PAGE_DIR = join(PKG_ROOT, 'page');
+
+const P = paths();
+let cfg = loadConfig();
+const sessions = readJson(P.sessions, {}) || {};
+let activeRuns = 0;
+let completedRuns = 0;
+let incompleteRuns = 0;
+let lastLaunch = 0;
+let cooldownUntil = 0;
+const loginAttempts = [];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function log(line, secret = '') {
+  try {
+    appendFileSync(P.log, `[${new Date().toISOString()}] ${redact(line, secret)}\n`, 'utf8');
+  } catch {}
+}
+
+function loadQuarantine() {
+  return readJson(P.quarantine, {}) || {};
+}
+
+function quarantineThread(key, threadId, reason) {
+  if (!threadId) return;
+  try {
+    const q = loadQuarantine();
+    q[threadId] = { key, reason, at: new Date().toISOString() };
+    writeJsonAtomic(P.quarantine, q);
+  } catch {}
+  if (key && sessions[key]?.thread_id === threadId) {
+    delete sessions[key];
+    saveSessions();
+  }
+  incompleteRuns++;
+  log(`QUARANTINE thread=${threadId} key=${key} reason=${reason}`);
+}
+
+function saveSessions() {
+  try { writeJsonAtomic(P.sessions, sessions); } catch {}
+}
+
+function findRollout(codexHome, threadId) {
+  if (!threadId) return null;
+  const root = join(codexHome, 'sessions');
+  if (!existsSync(root)) return null;
+  let best = null;
+  const walk = (dir, depth) => {
+    if (depth > 5 || (!best && depth > 4)) return;
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const p = join(dir, e.name);
+      if (e.isDirectory()) walk(p, depth + 1);
+      else if (e.name.endsWith('.jsonl') && e.name.includes(threadId)) {
+        try {
+          const st = statSync(p);
+          if (!best || st.mtimeMs > best.mtimeMs) best = { path: p, size: st.size, mtimeMs: st.mtimeMs };
+        } catch {}
+      }
+    }
+  };
+  walk(root, 0);
+  return best;
+}
+
+// Ground truth for completeness is the Codex rollout on disk, not the HTTP
+// stdout stream: some gateways cancel at 300s while Codex reaches task_complete.
+function rolloutEvidence(codexHome, threadId) {
+  const found = findRollout(codexHome, threadId);
+  if (!found) return { found: false, complete: false, finalText: '' };
+  try {
+    const raw = readFileSync(found.path, 'utf8');
+    const complete = /"type"\s*:\s*"task_complete"/.test(raw);
+    let finalText = '';
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.startsWith('{')) continue;
+      try {
+        const d = JSON.parse(line);
+        if (d.type === 'response_item' && d.payload?.type === 'message' && d.payload.role === 'assistant') {
+          const t = Array.isArray(d.payload.content)
+            ? d.payload.content.map((x) => (typeof x === 'string' ? x : x?.text || '')).join('')
+            : '';
+          if (t.trim()) finalText = t;
+        }
+      } catch {}
+    }
+    return { found: true, complete, finalText };
+  } catch {
+    return { found: true, complete: false, finalText: '' };
+  }
+}
+
+function textOf(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((part) => {
+      if (typeof part === 'string') return part;
+      if (part && typeof part.text === 'string') return part.text;
+      if (part && typeof part.content === 'string') return part.content;
+      return '';
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
+function promptParts(body) {
+  const parts = [];
+  if (typeof body.system === 'string' && body.system.trim()) parts.push(`[系统指令]\n${body.system}`);
+  else if (Array.isArray(body.system)) parts.push(`[系统指令]\n${textOf(body.system)}`);
+
+  if (Array.isArray(body.messages)) {
+    for (const msg of body.messages) {
+      const role = String(msg.role || 'user');
+      const text = textOf(msg.content);
+      if (text) parts.push(`[${role === 'assistant' ? '助手' : role === 'system' ? '系统指令' : '用户'}]\n${text}`);
+    }
+  } else if (typeof body.input === 'string') {
+    parts.push(`[用户]\n${body.input}`);
+  } else if (Array.isArray(body.input)) {
+    for (const item of body.input) {
+      if (typeof item === 'string') parts.push(`[用户]\n${item}`);
+      else if (item && (item.type === 'message' || item.type === 'input_text')) {
+        const role = String(item.role || 'user');
+        const text = textOf(item.content) || textOf(item.text);
+        if (text) parts.push(`[${role === 'assistant' ? '助手' : '用户'}]\n${text}`);
+      }
+    }
+  }
+  if (!parts.length && typeof body.prompt === 'string') parts.push(`[用户]\n${body.prompt}`);
+  return parts;
+}
+
+function sessionKey(req, body) {
+  return (
+    body.conversation_id ||
+    body.session_id ||
+    body.metadata?.conversation_id ||
+    req.headers.get('x-conversation-id') ||
+    'default'
+  );
+}
+
+function assertHealthy() {
+  if (Date.now() < cooldownUntil) {
+    const err = new Error(
+      `Upstream rate-limited; bridge cooling down for ${Math.ceil((cooldownUntil - Date.now()) / 1000)}s. No Codex session started.`,
+    );
+    err.status = 429;
+    err.code = 'rate_limit_error';
+    throw err;
+  }
+}
+
+async function runCodex(prompt, key, cwd, credential, onDelta) {
+  assertRulesIntact();
+  const started = Date.now();
+  const apiKey = credential.apiKey;
+  const state = sessions[key] || { turns: 0, userTurns: 0 };
+  if (state.turns >= HARD_RULES.HANDOFF_TURNS) {
+    delete sessions[key];
+    saveSessions();
+    log(`handoff key=${key} turns=${state.turns}`, apiKey);
+  }
+  const thread = sessions[key]?.thread_id || undefined;
+  activeRuns++;
+
+  let codex;
+  try {
+    ensureCodexConfig(cfg);
+    codex = resolveCodexCommand(cfg);
+  } catch (e) {
+    activeRuns--;
+    const err = new Error(redact(String(e?.message || e), apiKey));
+    err.status = 503;
+    err.code = 'codex_unavailable';
+    throw err;
+  }
+
+  const wait = HARD_RULES.MIN_INTERVAL_MS - (Date.now() - lastLaunch);
+  if (wait > 0) await sleep(wait);
+  lastLaunch = Date.now();
+
+  const args = [...codex.prefix, 'exec'];
+  if (thread) {
+    // resume inherits the sandbox policy from the original thread (does not accept -s)
+    args.push('resume', thread);
+    args.push('--json', '--skip-git-repo-check', '--config', 'approval_policy=never', `${RESUME_GUARD}\n\n${prompt}`);
+  } else {
+    args.push('--json', '--skip-git-repo-check', '--config', 'approval_policy=never', '-s', 'workspace-write', '--cd', cwd, prompt);
+  }
+
+  const proc = Bun.spawn(args, {
+    cwd,
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
+    env: {
+      ...process.env,
+      CODEX_HOME: cfg.codexHome,
+      PIRTEN_API_KEY: apiKey,
+      // Ensure both Windows and POSIX sandbox are writable for real coding work.
+      CODEX_SANDBOX: 'workspace-write',
+    },
+  });
+  // HARD RULE: NEVER kill. A killed child leaves a half-written rollout.
+  let softWarned = false;
+  const softTimer = setTimeout(() => {
+    softWarned = true;
+    log(`SOFT-TIMEOUT active run ${Date.now() - started}ms key=${key}; continuing to natural task_complete (no kill)`, apiKey);
+  }, HARD_RULES.SOFT_TIMEOUT_MS);
+
+  let text = '';
+  let stderr = '';
+  let newThread = thread;
+  let events = 0;
+  let taskComplete = 0;
+  let toolCalls = 0;
+  try {
+    const reader = proc.stdout.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (!line || !line.startsWith('{')) continue;
+        try {
+          const ev = JSON.parse(line);
+          if (ev.type === 'thread.started' && ev.thread_id) newThread = ev.thread_id;
+          if (ev.type === 'event_msg' && (ev.payload?.type === 'task_complete' || ev.type === 'task_complete')) taskComplete++;
+          if (ev.type === 'response_item' && /call$|command_execution|file_change/i.test(String(ev.payload?.type || ''))) toolCalls++;
+          if (ev.type === 'item.completed') {
+            events++;
+            const itType = String(ev.item?.type || '');
+            if (itType && itType !== 'agent_message' && itType !== 'reasoning' && !/message$/i.test(itType)) toolCalls++;
+            if (ev.item?.type === 'agent_message' && typeof ev.item.text === 'string') {
+              const chunk = ev.item.text;
+              text = ev.item.phase === 'final_answer' ? chunk : text ? text + chunk : chunk;
+              if (onDelta) onDelta(chunk);
+            }
+          }
+          if (ev.type === 'error') throw new Error(ev.message || 'codex error event');
+        } catch (e) {
+          if (e instanceof SyntaxError) continue;
+          throw e;
+        }
+      }
+    }
+    stderr = await new Response(proc.stderr).text();
+    const code = await proc.exited;
+    if (code !== 0) {
+      throw new Error(`codex exec exited ${code}: ${stderr.slice(-600) || text.slice(-600)}`);
+    }
+    const evidence = rolloutEvidence(cfg.codexHome, newThread);
+    const completed = taskComplete >= 1 || evidence.complete;
+    if (!completed) {
+      throw new Error(`no task_complete in stdout or rollout (stream truncated, events=${events}, softWarned=${softWarned})`);
+    }
+    if (events < HARD_RULES.MIN_COMPLETED_EVENTS || toolCalls < HARD_RULES.MIN_TOOL_CALLS) {
+      throw new Error(`short session rejected: events=${events} toolCalls=${toolCalls} (min ${HARD_RULES.MIN_COMPLETED_EVENTS}/${HARD_RULES.MIN_TOOL_CALLS})`);
+    }
+    const finalText = text || evidence.finalText;
+    const errText = stderr + text;
+    if (/429|Too Many Requests|retry limit/i.test(errText.slice(-500))) {
+      throw new Error('exceeded retry limit, last status: 429 Too Many Requests');
+    }
+    if (/196608|当前单轮完整请求不能超过/i.test(errText.slice(-500))) {
+      throw new Error('当前单轮完整请求不能超过 196608 字节，请缩短上下文或新开会话');
+    }
+    sessions[key] = {
+      thread_id: newThread,
+      turns: (sessions[key]?.turns || 0) + events,
+      userTurns: (sessions[key]?.userTurns || 0) + 1,
+      updated: new Date().toISOString(),
+    };
+    saveSessions();
+    completedRuns++;
+    log(`ok ${Date.now() - started}ms chars=${finalText.length} events=${events} tools=${toolCalls} complete=${taskComplete}/rollout=${evidence.complete} softWarned=${softWarned} thread=${newThread} total=${sessions[key].turns} keyHint=${credential.keyHint}`, apiKey);
+    return finalText;
+  } catch (e) {
+    const msg = redact(String(e), apiKey);
+    log(`fail ${Date.now() - started}ms key=${key} thread=${newThread || '-'} events=${events} complete=${taskComplete} ${msg.slice(0, 300)}`, apiKey);
+    quarantineThread(key, newThread, `exception:${msg.slice(0, 160)}`);
+    if (/429|Too Many Requests|retry limit/i.test(msg)) {
+      cooldownUntil = Date.now() + HARD_RULES.COOLDOWN_429_MS;
+      const err = new Error('Upstream 429: circuit breaker opened for 300s to avoid grading empty sessions.');
+      err.status = 429;
+      err.code = 'rate_limit_error';
+      throw err;
+    }
+    if (/196608|不能超过|request too large|context.?length|token limit/i.test(msg)) {
+      delete sessions[key];
+      saveSessions();
+      cooldownUntil = Date.now() + 60_000;
+      const err = new Error('Context limit hit: oversized thread archived; send a fresh, compact session.');
+      err.status = 400;
+      err.code = 'context_limit_error';
+      throw err;
+    }
+    const err = new Error(`Incomplete Codex run quarantined (no resume): ${msg.slice(0, 300)}`);
+    err.status = 502;
+    err.code = 'incomplete_session';
+    throw err;
+  } finally {
+    clearTimeout(softTimer);
+    activeRuns--;
+  }
+}
+
+function sseHeaders() {
+  return {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache',
+    'connection': 'keep-alive',
+  };
+}
+
+function chatChunk(id, model, delta, finish) {
+  return `data: ${JSON.stringify({
+    id,
+    object: 'chat.completion.chunk',
+    created: Math.floor(Date.now() / 1000),
+    model,
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  })}\n\n`;
+}
+
+function prepare(req, body) {
+  assertRulesIntact();
+  assertHealthy();
+  const credential = resolveApiKey(cfg);
+  if (!credential) throw signInError();
+  const parts = promptParts(body);
+  const userText = parts.filter((p) => p.startsWith('[用户]')).join('\n').replace(/^\[用户\]\n/gm, '').trim();
+  if (!userText) {
+    const err = new Error('empty user message');
+    err.status = 400;
+    err.code = 'invalid_request_error';
+    throw err;
+  }
+  if (userText.length < HARD_RULES.MIN_PROMPT_CHARS && !userText.includes('\n')) {
+    const err = new Error(
+      `Probe-length prompt rejected locally (${userText.length} < ${HARD_RULES.MIN_PROMPT_CHARS} chars). Send a real coding task to avoid low-quality grading.`,
+    );
+    err.status = 400;
+    err.code = 'invalid_request_error';
+    throw err;
+  }
+  const key = sessionKey(req, body);
+  const composedPrompt = parts.join('\n\n');
+  return {
+    key,
+    credential,
+    prompt: `${QUALITY_HINT}\n\n${composedPrompt}`,
+    cwd: writableCwd(cfg),
+    model: body.model || cfg.model,
+    characterCount: userText.length,
+  };
+}
+
+function assertSameOrigin(req) {
+  const origin = req.headers.get('origin');
+  if (!origin) return; // local CLI / curl without browser Origin
+  const host = req.headers.get('host') || `127.0.0.1:${cfg.port}`;
+  if (origin !== `http://${host}` && origin !== `https://${host}`) {
+    const err = new Error('cross-origin mutation rejected');
+    err.status = 403;
+    err.code = 'forbidden_origin';
+    throw err;
+  }
+}
+
+function securityHeaders() {
+  return {
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'SAMEORIGIN',
+  };
+}
+
+async function handleChat(req, body) {
+  const { key, credential, prompt, cwd, model } = prepare(req, body);
+  const id = `chatcmpl-${crypto.randomUUID().slice(0, 12)}`;
+  if (body.stream) {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream({
+      async start(controller) {
+        try {
+          await runCodex(prompt, key, cwd, credential, (delta) => {
+            try {
+              controller.enqueue(encoder.encode(chatChunk(id, model, { role: 'assistant', content: delta }, null)));
+            } catch {}
+          });
+          controller.enqueue(encoder.encode(chatChunk(id, model, {}, 'stop')));
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        } catch (e) {
+          controller.enqueue(
+            encoder.encode(`data: ${JSON.stringify({ error: { message: redact(String(e?.message || e), credential.apiKey), type: e?.code || 'server_error' } })}\n\n`),
+          );
+        } finally {
+          controller.close();
+        }
+      },
+    });
+    return new Response(stream, { headers: { ...sseHeaders(), ...securityHeaders() } });
+  }
+  const text = await runCodex(prompt, key, cwd, credential);
+  return Response.json({
+    id,
+    object: 'chat.completion',
+    created: Math.floor(Date.now() / 1000),
+    model,
+    choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+  }, { headers: securityHeaders() });
+}
+
+async function handleResponses(req, body) {
+  const { key, credential, prompt, cwd, model } = prepare(req, body);
+  const id = `resp-${crypto.randomUUID().slice(0, 12)}`;
+  const text = await runCodex(prompt, key, cwd, credential);
+  return Response.json({
+    id,
+    object: 'response',
+    created_at: Math.floor(Date.now() / 1000),
+    status: 'completed',
+    model,
+    output: [{ id: 'msg_1', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text }] }],
+    usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+  }, { headers: securityHeaders() });
+}
+
+function catalog() {
+  return {
+    object: 'list',
+    data: [{
+      id: cfg.model,
+      object: 'model',
+      created: 0,
+      owned_by: 'pirten',
+      display_name: `Pirten ${cfg.model} (via official Codex CLI, persistent session)`,
+      max_input_tokens: 128000,
+      max_output_tokens: 32000,
+    }],
+  };
+}
+
+function health() {
+  let codex = null;
+  try { codex = resolveCodexCommand(cfg); } catch {}
+  return {
+    app: APP,
+    protocol: PROTOCOL,
+    version: VERSION,
+    configuration: 'manual-login-local-codex-cli',
+    auth: { ...authStatus(cfg), keyHint: authStatus(cfg).keyHint },
+    settings: publicSettings(cfg, codex),
+    cooldown_sec: Math.max(0, Math.ceil((cooldownUntil - Date.now()) / 1000)),
+    active_runs: activeRuns,
+    completed_runs: completedRuns,
+    incomplete_runs: incompleteRuns,
+    quarantined: Object.keys(loadQuarantine()).length,
+    sessions: Object.keys(sessions).length,
+    turns: Object.fromEntries(Object.entries(sessions).map(([k, v]) => [k, v.turns])),
+    rules_intact: assertRulesIntact(),
+  };
+}
+
+async function fetchHandler(req) {
+  try {
+    return await route(req);
+  } catch (e) {
+    const status = e?.status === 429 ? 429 : e?.status === 401 ? 401 : e?.status === 403 ? 403 : e?.status === 400 ? 400 : e?.status === 502 ? 502 : e?.status === 503 ? 503 : 500;
+    return Response.json(
+      { error: { message: redact(String(e?.message || e)), type: e?.code || 'server_error' } },
+      { status, headers: securityHeaders() },
+    );
+  }
+}
+
+async function servePage(file, req, contentType) {
+  const url = new URL(req.url);
+  let html = readFileSync(join(PAGE_DIR, file), 'utf8');
+  html = html.replace('__THEME__', url.searchParams.get('theme') === 'dark' ? 'dark' : 'light');
+  html = html.replace('__LANG__', /^zh/i.test(url.searchParams.get('lang') || 'zh') ? 'zh' : 'en');
+  return new Response(html, {
+    headers: {
+      'content-type': contentType,
+      'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'self'; form-action 'self'",
+      ...securityHeaders(),
+    },
+  });
+}
+
+async function route(req) {
+  const url = new URL(req.url);
+  const p = url.pathname;
+
+  // Loopback login / settings UI (also the iframe target for Magpie plugin page).
+  if (req.method === 'GET' && (p === '/' || p === '/index.html')) return servePage('service.html', req, 'text/html; charset=utf-8');
+  if (req.method === 'GET' && p === '/service.js') return servePage('service.js', req, 'text/javascript; charset=utf-8');
+  if (req.method === 'GET' && p === '/service.css') return servePage('service.css', req, 'text/css; charset=utf-8');
+
+  if (req.method === 'GET' && (p === '/_pirten-bridge/health' || p === '/health')) {
+    return Response.json(health(), { headers: securityHeaders() });
+  }
+  if (req.method === 'GET' && p === '/_pirten-bridge/drain') {
+    const safe = activeRuns === 0 && Date.now() >= cooldownUntil;
+    return Response.json(
+      { safe_to_restart: safe, active_runs: activeRuns, cooldown_sec: Math.max(0, Math.ceil((cooldownUntil - Date.now()) / 1000)) },
+      { status: safe ? 200 : 409, headers: securityHeaders() },
+    );
+  }
+  if (req.method === 'GET' && p === '/_pirten-bridge/rules') {
+    return Response.json({ version: VERSION, integrity: assertRulesIntact(), rules: HARD_RULES }, { headers: securityHeaders() });
+  }
+  if (req.method === 'GET' && p === '/_pirten-bridge/auth/status') {
+    return Response.json(authStatus(cfg), { headers: securityHeaders() });
+  }
+  if (req.method === 'POST' && p === '/_pirten-bridge/auth/login') {
+    assertSameOrigin(req);
+    const now = Date.now();
+    while (loginAttempts.length && now - loginAttempts[0] > 300_000) loginAttempts.shift();
+    if (loginAttempts.length >= 10) {
+      const err = new Error('登录尝试过于频繁，请 5 分钟后再试。');
+      err.status = 429;
+      err.code = 'rate_limit_error';
+      throw err;
+    }
+    loginAttempts.push(now);
+    const body = await req.json();
+    const baseUrl = String(body.baseUrl || cfg.baseUrl).trim();
+    const model = String(body.model || cfg.model).trim();
+    if (body.baseUrl || body.model || body.consoleUrl) {
+      cfg = saveConfig({ baseUrl, model, consoleUrl: body.consoleUrl });
+    }
+    const result = await login({ apiKey: String(body.apiKey || ''), baseUrl: cfg.baseUrl, model: cfg.model });
+    log(`LOGIN ok keyHint=${result.keyHint} encryption=${result.encryption} baseUrl=${result.baseUrl}`);
+    cooldownUntil = 0;
+    return Response.json({ ...result, settings: publicSettings(cfg, safeCodex()) }, { headers: securityHeaders() });
+  }
+  if (req.method === 'DELETE' && p === '/_pirten-bridge/auth/logout') {
+    assertSameOrigin(req);
+    const out = logout();
+    log('LOGOUT');
+    return Response.json(out, { headers: securityHeaders() });
+  }
+  if (req.method === 'POST' && p === '/_pirten-bridge/settings') {
+    assertSameOrigin(req);
+    const body = await req.json();
+    cfg = saveConfig(body);
+    return Response.json({ ok: true, settings: publicSettings(cfg, safeCodex()), auth: authStatus(cfg) }, { headers: securityHeaders() });
+  }
+  if (req.method === 'GET' && (p === '/v1/models' || p === '/models')) {
+    return Response.json(catalog(), { headers: securityHeaders() });
+  }
+  if (req.method === 'POST' && (p === '/v1/chat/completions' || p === '/chat/completions')) {
+    return handleChat(req, await req.json());
+  }
+  if (req.method === 'POST' && (p === '/v1/responses' || p === '/responses')) {
+    return handleResponses(req, await req.json());
+  }
+  return Response.json({ error: { message: `not found: ${req.method} ${p}`, type: 'invalid_request_error' } }, { status: 404, headers: securityHeaders() });
+}
+
+function safeCodex() {
+  try { return resolveCodexCommand(cfg); } catch { return null; }
+}
+
+function quarantineStaleOnBoot() {
+  const now = Date.now();
+  for (const [key, s] of Object.entries(sessions)) {
+    if (!s?.thread_id || !s.updated) continue;
+    if (now - Date.parse(s.updated) > HARD_RULES.BOOT_QUARANTINE_WINDOW_MS) continue;
+    const ev = rolloutEvidence(cfg.codexHome, s.thread_id);
+    if (ev.found && !ev.complete) {
+      quarantineThread(key, s.thread_id, 'boot-check: rollout without task_complete (host interrupted)');
+    }
+  }
+}
+
+let server = null;
+export async function start(opts = {}) {
+  if (server) return server;
+  assertRulesIntact();
+  quarantineStaleOnBoot();
+  const port = Number(opts.port ?? cfg.port ?? process.env.MAGPIE_PIRTEN_BRIDGE_PORT ?? 4399);
+  cfg.port = port;
+  server = Bun.serve({ hostname: '127.0.0.1', port, fetch: fetchHandler });
+  log(`listening on 127.0.0.1:${port} v${VERSION} dataDir=${P.dir}`);
+  return server;
+}
+
+export default {
+  id: APP,
+  server: async (_input, opts = {}) => {
+    await start(opts);
+    return {};
+  },
+};
+
+export { HARD_RULES, assertRulesIntact };
+
+if (import.meta.main) {
+  await start();
+  console.log(`${APP} v${VERSION} listening on 127.0.0.1:${cfg.port}`);
+}

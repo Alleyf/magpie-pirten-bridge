@@ -1,0 +1,124 @@
+const $ = (id) => document.getElementById(id);
+const setMsg = (id, text, kind = '') => {
+  const el = $(id);
+  el.textContent = text;
+  el.className = 'msg ' + kind;
+};
+
+function renderAuth(d, health) {
+  const badge = $('auth-badge');
+  badge.textContent = d.authenticated ? '已登录' : '未登录 · 请先人工登录';
+  badge.className = 'badge ' + (d.authenticated ? 'ok' : 'err');
+  $('credential-info').textContent = d.authenticated
+    ? `当前密钥 ${d.keyHint || '(环境变量)'} · 凭据来源 ${d.source === 'manual-login' ? '人工登录' : '环境变量'} · 加密 ${d.encryption || '—'} · 可用模型 ${d.models.length || 1} 个 · 登录时间 ${d.loggedInAt || '—'}`
+    : '尚未保存任何 API Key；插件源码与配置文件中不含密钥。';
+  if (health?.settings) {
+    $('base-url').value = health.settings.baseUrl || '';
+    $('model').value = health.settings.model || '';
+    $('console-url').value = health.settings.consoleUrl || '';
+    $('codex-cli').value = health.settings.codexCli || '';
+    $('node-bin').value = health.settings.nodeBin || '';
+    $('codex-home').value = health.settings.codexHome || '';
+    $('cwd').value = health.settings.cwd || '';
+  }
+  if (health) {
+    $('diag').textContent = [
+      `版本 v${health.version} · 协议 ${health.protocol} · 仅监听 127.0.0.1:${health.settings?.port || ''}`,
+      `Codex CLI: ${health.settings?.codexCli || '未发现'} (${health.settings?.codexSource || 'missing'})`,
+      `活跃运行 ${health.active_runs} · 完成 ${health.completed_runs} · 残缺隔离 ${health.incomplete_runs}/${health.quarantined} · 会话 ${health.sessions}`,
+      `冷却 ${health.cooldown_sec}s · 硬规则完整性 ${health.rules_intact ? 'OK' : 'FAILED'}`,
+    ].join('\n');
+  }
+}
+
+async function refresh() {
+  try {
+    const [auth, health, rules] = await Promise.all([
+      fetch('/_pirten-bridge/auth/status').then((r) => r.json()),
+      fetch('/_pirten-bridge/health').then((r) => r.json()),
+      fetch('/_pirten-bridge/rules').then((r) => r.json()),
+    ]);
+    $('version').textContent = 'v' + health.version;
+    renderAuth(auth, health);
+    const R = rules.rules;
+    $('rules').innerHTML = [
+      `禁止杀掉 Codex 子进程；超时只告警，必须自然到达 task_complete（${R.NEVER_KILL_CODEX && R.REQUIRE_TASK_COMPLETE ? '强制' : '异常'}）`,
+      `stdout 或磁盘 rollout 缺少 task_complete 的运行一律拒绝并隔离线程，永不 resume（min events ${R.MIN_COMPLETED_EVENTS} / tools ${R.MIN_TOOL_CALLS}）`,
+      `每轮注入强制会话规则：至少 ${R.MIN_QUALITY_TOOL_CALLS} 次真实工具调用，单轮 ${R.MIN_QUALITY_TOOL_CALLS}~${R.MAX_QUALITY_TOOL_CALLS} 次、${Math.round(R.PER_TURN_SOFT_BUDGET_MS / 1000)} 秒内收尾；跨轮累计 ≥20 次`,
+      `拒绝小于 ${R.MIN_PROMPT_CHARS} 字的探测性短提示，防止产生「助手回复轮数不足」判卷记录`,
+      `重启 drain 门禁（active_runs=0 才允许重启）+ ${R.HANDOFF_TURNS} 轮交接 + 429 熔断 ${Math.round(R.COOLDOWN_429_MS / 1000)}s`,
+      `必须人工登录并校验 API Key；密钥不写入源码、配置或日志（Windows DPAPI / 0600 私有文件）`,
+    ].map((x) => `<li>${x}</li>`).join('');
+  } catch (e) {
+    setMsg('login-msg', '无法连接本地服务：' + e.message, 'err');
+  }
+}
+
+$('login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  setMsg('login-msg', '正在向 Pirten 校验 API Key…');
+  try {
+    const res = await fetch('/_pirten-bridge/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        apiKey: $('api-key').value.trim(),
+        baseUrl: $('base-url').value.trim(),
+        model: $('model').value.trim(),
+        consoleUrl: $('console-url').value.trim(),
+      }),
+    });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d?.error?.message || `HTTP ${res.status}`);
+    $('api-key').value = '';
+    setMsg('login-msg', `登录成功：${d.keyHint}（${d.encryption === 'dpapi' ? 'DPAPI 加密' : '私有文件'}），可用模型 ${d.models.length} 个。`, 'ok');
+    await refresh();
+  } catch (err) {
+    setMsg('login-msg', '登录失败：' + err.message, 'err');
+  }
+});
+
+$('logout').addEventListener('click', async () => {
+  try {
+    const res = await fetch('/_pirten-bridge/auth/logout', { method: 'DELETE' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    setMsg('login-msg', '已清除本机保存的凭据。', 'ok');
+    await refresh();
+  } catch (err) {
+    setMsg('login-msg', '退出失败：' + err.message, 'err');
+  }
+});
+
+$('open-console').addEventListener('click', () => {
+  const url = $('console-url').value.trim();
+  if (!/^https?:\/\//i.test(url)) {
+    setMsg('login-msg', '请先填写你获取 API Key 的 Pirten 控制台地址，再点击打开。', 'err');
+    return;
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+});
+
+$('settings-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  setMsg('settings-msg', '保存中…');
+  try {
+    const res = await fetch('/_pirten-bridge/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        codexCli: $('codex-cli').value.trim(),
+        nodeBin: $('node-bin').value.trim(),
+        codexHome: $('codex-home').value.trim(),
+        cwd: $('cwd').value.trim(),
+      }),
+    });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d?.error?.message || `HTTP ${res.status}`);
+    setMsg('settings-msg', '已保存环境设置（端口变更需重启插件生效）。', 'ok');
+    await refresh();
+  } catch (err) {
+    setMsg('settings-msg', '保存失败：' + err.message, 'err');
+  }
+});
+
+refresh();

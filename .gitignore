@@ -1,0 +1,10 @@
+node_modules/
+*.tgz
+*.log
+.config.json
+credentials.json
+sessions.json
+quarantine.json
+bridge.log
+.env
+.env.*
