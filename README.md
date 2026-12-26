@@ -8,6 +8,8 @@
 
 插件页面（`Pirten Bridge 登录与设置`）**只负责三件事**：人工登录并保存 API Key、设置本机 Codex CLI 路径与工作目录、查看内置硬规则与运行状态。它**不会发起对话或自动化测试请求、不会消耗额度**；实际对话仅在你于 Magpie 中主动选择 `Pirten Bridge` 模型并发消息时才发生。页面兼容 Magpie 的沙箱 iframe（`Origin: null`），通过单页随机令牌与回环地址 CSP 校验保障安全。
 
+带路页 `page/index.html` 与 Magpie 官方插件一致：在 `<head>` 加载 `_magpie/bridge.js` 完成握手，再以 `defer` 加载 `boot.js`；`boot.js` 通过 `magpie.options.get().port`（桌面端）或 `magpie.service`（Magpie Web 代理）直达本机服务，5 秒未跳成即显示可重试提示，不再无限停在「正在连接本地登录服务」。
+
 > 请勿用自动化脚本反复触发对话/探测请求：短会话或残缺会话可能被判卷系统判为不通过并导致账号受限。
 
 ## 安装与登录

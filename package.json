@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-bridge",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Magpie provider bridge for the Pirten Developer Program via official Codex CLI, with manual sign-in and enforced long-conversation quality rules.",
   "type": "module",
   "license": "MIT",

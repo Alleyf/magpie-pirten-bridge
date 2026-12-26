@@ -26,7 +26,7 @@ import {
 import { HARD_RULES, QUALITY_HINT, RESUME_GUARD, assertRulesIntact } from '../lib/rules.mjs';
 
 const PROTOCOL = 2;
-const VERSION = '1.0.3';
+const VERSION = '1.0.4';
 const PKG_ROOT = join(import.meta.dir, '..');
 const PAGE_DIR = join(PKG_ROOT, 'page');
 
