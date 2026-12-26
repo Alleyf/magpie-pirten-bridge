@@ -26,7 +26,7 @@ import {
 import { HARD_RULES, QUALITY_HINT, RESUME_GUARD, assertRulesIntact } from '../lib/rules.mjs';
 
 const PROTOCOL = 2;
-const VERSION = '1.0.2';
+const VERSION = '1.0.3';
 const PKG_ROOT = join(import.meta.dir, '..');
 const PAGE_DIR = join(PKG_ROOT, 'page');
 
@@ -675,17 +675,17 @@ export async function start(opts = {}) {
   if (server) return server;
   assertRulesIntact();
   quarantineStaleOnBoot();
-  const explicitPort = opts.port !== undefined && opts.port !== null;
   const port = Number(opts.port ?? cfg.port ?? process.env.MAGPIE_PIRTEN_BRIDGE_PORT ?? DEFAULT_PORT);
   cfg.port = port;
   // The Magpie plugin page declares its own service port in package.json, which
-  // can differ from the saved port in config.json. On automatic startup, listen
-  // on both loopback ports so the sandboxed iframe always lands on the live
-  // service on first hop. An explicit opts.port binds only that port.
+  // can differ from the saved port or the host's explicit option. Always listen
+  // on the declared loopback port as well so the sandboxed iframe lands on a
+  // live service on the first hop. Port 0 (ephemeral, used by tests) binds only
+  // the requested ephemeral port.
   const manifest = readJson(join(PKG_ROOT, 'package.json'), {}) || {};
   const declared = Number(manifest?.magpie?.page?.service?.port ?? manifest?.magpie?.options?.port ?? DEFAULT_PORT);
-  const ports = (explicitPort ? [port] : [...new Set([port, declared])])
-    .filter((p) => Number.isInteger(p) && p >= 0 && p < 65536);
+  const candidates = port === 0 ? [port] : [port, declared];
+  const ports = [...new Set(candidates)].filter((p) => Number.isInteger(p) && p >= 0 && p < 65536);
   for (const p of ports) {
     try {
       const s = Bun.serve({ hostname: '127.0.0.1', port: p, fetch: fetchHandler });
