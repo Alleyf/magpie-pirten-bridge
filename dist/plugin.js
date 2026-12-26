@@ -18,7 +18,7 @@ import { join } from 'node:path';
 import {
   APP, IS_WIN, paths, readJson, writeJsonAtomic,
   loadConfig, saveConfig, resolveCodexCommand, ensureCodexConfig,
-  writableCwd, publicSettings,
+  writableCwd, publicSettings, DEFAULT_PORT,
 } from '../lib/config.mjs';
 import {
   login, logout, authStatus, resolveApiKey, signInError, maskKey, redact,
@@ -26,7 +26,7 @@ import {
 import { HARD_RULES, QUALITY_HINT, RESUME_GUARD, assertRulesIntact } from '../lib/rules.mjs';
 
 const PROTOCOL = 2;
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 const PKG_ROOT = join(import.meta.dir, '..');
 const PAGE_DIR = join(PKG_ROOT, 'page');
 
@@ -400,9 +400,15 @@ function prepare(req, body) {
 const PAGE_TOKEN = Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => b.toString(16).padStart(2, '0')).join('');
 const PAGE_TOKEN_HEADER = 'x-bridge-token';
 
+const listeningPorts = new Set();
 function allowedOrigins() {
-  const port = server?.port || cfg.port || 4399;
-  return new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`]);
+  const ports = listeningPorts.size ? [...listeningPorts] : [server?.port || cfg.port || DEFAULT_PORT];
+  const out = new Set();
+  for (const port of ports) {
+    out.add(`http://127.0.0.1:${port}`);
+    out.add(`http://localhost:${port}`);
+  }
+  return out;
 }
 
 function browserOriginOK(req) {
@@ -515,6 +521,7 @@ function health() {
     version: VERSION,
     configuration: 'manual-login-local-codex-cli',
     auth: { ...authStatus(cfg), keyHint: authStatus(cfg).keyHint },
+    listen_ports: [...listeningPorts],
     settings: publicSettings(cfg, codex),
     cooldown_sec: Math.max(0, Math.ceil((cooldownUntil - Date.now()) / 1000)),
     active_runs: activeRuns,
@@ -668,10 +675,28 @@ export async function start(opts = {}) {
   if (server) return server;
   assertRulesIntact();
   quarantineStaleOnBoot();
-  const port = Number(opts.port ?? cfg.port ?? process.env.MAGPIE_PIRTEN_BRIDGE_PORT ?? 4399);
+  const explicitPort = opts.port !== undefined && opts.port !== null;
+  const port = Number(opts.port ?? cfg.port ?? process.env.MAGPIE_PIRTEN_BRIDGE_PORT ?? DEFAULT_PORT);
   cfg.port = port;
-  server = Bun.serve({ hostname: '127.0.0.1', port, fetch: fetchHandler });
-  log(`listening on 127.0.0.1:${port} v${VERSION} dataDir=${P.dir}`);
+  // The Magpie plugin page declares its own service port in package.json, which
+  // can differ from the saved port in config.json. On automatic startup, listen
+  // on both loopback ports so the sandboxed iframe always lands on the live
+  // service on first hop. An explicit opts.port binds only that port.
+  const manifest = readJson(join(PKG_ROOT, 'package.json'), {}) || {};
+  const declared = Number(manifest?.magpie?.page?.service?.port ?? manifest?.magpie?.options?.port ?? DEFAULT_PORT);
+  const ports = (explicitPort ? [port] : [...new Set([port, declared])])
+    .filter((p) => Number.isInteger(p) && p >= 0 && p < 65536);
+  for (const p of ports) {
+    try {
+      const s = Bun.serve({ hostname: '127.0.0.1', port: p, fetch: fetchHandler });
+      if (!server) server = s;
+      listeningPorts.add(s.port);
+      log(`listening on 127.0.0.1:${s.port} v${VERSION} dataDir=${P.dir}`);
+    } catch (e) {
+      log(`bind skipped 127.0.0.1:${p}: ${String(e?.message || e).slice(0, 160)}`);
+    }
+  }
+  if (!server) throw new Error('no loopback port could be bound');
   return server;
 }
 

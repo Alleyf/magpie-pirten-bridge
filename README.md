@@ -20,6 +20,7 @@
 
 2. 在 Magpie 插件市场安装本仓库（`github:Alleyf/magpie-pirten-bridge`），或本地安装后重启 Magpie。
 3. 打开插件页面「Pirten Bridge 登录」，会跳转到本机 `http://127.0.0.1:4399/`：
+   - 服务默认同时监听 `package.json` 声明的插件页端口（`4399`）与 `config.json` 中保存的端口（若不同，例如 `4499`），避免改端口后插件页卡在「正在连接本地登录服务」；宿主 API 读取与端口跳转均有超时与候选回退。
    - 在 Pirten 官方控制台登录你的账号并创建 API Key；
    - 填入 API Key、API 地址（默认 `https://api.pirten.com/v1`）和模型（默认 `gpt-6.3-astra`）；
    - 点「登录并验证」：服务端调用 `<baseUrl>/models` 校验后保存凭据；失败不落盘。
