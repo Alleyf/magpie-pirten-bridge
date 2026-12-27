@@ -24,9 +24,13 @@ import {
   login, logout, authStatus, resolveApiKey, signInError, maskKey, redact,
 } from '../lib/auth.mjs';
 import { HARD_RULES, QUALITY_HINT, RESUME_GUARD, assertRulesIntact } from '../lib/rules.mjs';
+import {
+  CONTINUITY_DEFAULTS, foldPromptParts, isCompactionRequest,
+  classifyUpstreamLimit, deriveAlias,
+} from '../lib/continuity.mjs';
 
 const PROTOCOL = 2;
-const VERSION = '1.0.4';
+const VERSION = '1.1.0';
 const PKG_ROOT = join(import.meta.dir, '..');
 const PAGE_DIR = join(PKG_ROOT, 'page');
 
@@ -38,6 +42,8 @@ let completedRuns = 0;
 let incompleteRuns = 0;
 let lastLaunch = 0;
 let cooldownUntil = 0;
+let cooldownReason = '';
+const continuityStats = { folded: 0, archivedSegments: 0, omittedSegments: 0, redactions: 0, compactionBlocked: 0, handoffs: 0, limitHandled: 0 };
 const loginAttempts = [];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -151,7 +157,7 @@ function promptParts(body) {
   } else if (Array.isArray(body.input)) {
     for (const item of body.input) {
       if (typeof item === 'string') parts.push(`[用户]\n${item}`);
-      else if (item && (item.type === 'message' || item.type === 'input_text')) {
+      else if (item && (item.type === 'message' || item.type === 'input_text' || item.role)) {
         const role = String(item.role || 'user');
         const text = textOf(item.content) || textOf(item.text);
         if (text) parts.push(`[${role === 'assistant' ? '助手' : '用户'}]\n${text}`);
@@ -175,7 +181,7 @@ function sessionKey(req, body) {
 function assertHealthy() {
   if (Date.now() < cooldownUntil) {
     const err = new Error(
-      `Upstream rate-limited; bridge cooling down for ${Math.ceil((cooldownUntil - Date.now()) / 1000)}s. No Codex session started.`,
+      `Upstream ${cooldownReason || 'rate-limited'}; bridge cooling down for ${Math.ceil((cooldownUntil - Date.now()) / 1000)}s. No Codex session started.`,
     );
     err.status = 429;
     err.code = 'rate_limit_error';
@@ -191,7 +197,8 @@ async function runCodex(prompt, key, cwd, credential, onDelta) {
   if (state.turns >= HARD_RULES.HANDOFF_TURNS) {
     delete sessions[key];
     saveSessions();
-    log(`handoff key=${key} turns=${state.turns}`, apiKey);
+    continuityStats.handoffs++;
+    log(`handoff key=${key} alias=${deriveAlias(key, continuityStats.handoffs)} turns=${state.turns}`, apiKey);
   }
   const thread = sessions[key]?.thread_id || undefined;
   activeRuns++;
@@ -317,20 +324,33 @@ async function runCodex(prompt, key, cwd, credential, onDelta) {
     const msg = redact(String(e), apiKey);
     log(`fail ${Date.now() - started}ms key=${key} thread=${newThread || '-'} events=${events} complete=${taskComplete} ${msg.slice(0, 300)}`, apiKey);
     quarantineThread(key, newThread, `exception:${msg.slice(0, 160)}`);
-    if (/429|Too Many Requests|retry limit/i.test(msg)) {
-      cooldownUntil = Date.now() + HARD_RULES.COOLDOWN_429_MS;
-      const err = new Error('Upstream 429: circuit breaker opened for 300s to avoid grading empty sessions.');
-      err.status = 429;
-      err.code = 'rate_limit_error';
-      throw err;
-    }
-    if (/196608|不能超过|request too large|context.?length|token limit/i.test(msg)) {
-      delete sessions[key];
-      saveSessions();
-      cooldownUntil = Date.now() + 60_000;
-      const err = new Error('Context limit hit: oversized thread archived; send a fresh, compact session.');
-      err.status = 400;
-      err.code = 'context_limit_error';
+    const limit = classifyUpstreamLimit(msg);
+    if (limit) {
+      continuityStats.limitHandled++;
+      if (limit.cooldownMs > 0) {
+        cooldownUntil = Date.now() + limit.cooldownMs;
+        cooldownReason = limit.kind;
+      }
+      if (limit.handoff) {
+        delete sessions[key];
+        saveSessions();
+        continuityStats.handoffs++;
+      }
+      log(`limit-handled kind=${limit.kind} cooldown=${limit.cooldownMs}ms handoff=${limit.handoff} alias=${deriveAlias(key, continuityStats.handoffs)}`, apiKey);
+      let err;
+      if (limit.kind === 'rate_429') {
+        err = new Error('Upstream 429: circuit breaker opened for 300s to avoid grading empty sessions.');
+        err.status = 429;
+        err.code = 'rate_limit_error';
+      } else if (limit.kind === 'suspend_403') {
+        err = new Error('Upstream pass-rate suspension (403): bridge paused for 300s, incomplete thread quarantined.');
+        err.status = 429;
+        err.code = 'rate_limit_error';
+      } else {
+        err = new Error(`${limit.kind}: thread handed off to a fresh session; send a compact continuation prompt.`);
+        err.status = 400;
+        err.code = 'context_limit_error';
+      }
       throw err;
     }
     const err = new Error(`Incomplete Codex run quarantined (no resume): ${msg.slice(0, 300)}`);
@@ -374,7 +394,10 @@ function prepare(req, body) {
     err.code = 'invalid_request_error';
     throw err;
   }
-  if (userText.length < HARD_RULES.MIN_PROMPT_CHARS && !userText.includes('\n')) {
+  const key = sessionKey(req, body);
+  const compaction = isCompactionRequest(parts);
+  if (compaction) continuityStats.compactionBlocked++;
+  if (!compaction && userText.length < HARD_RULES.MIN_PROMPT_CHARS && !userText.includes('\n')) {
     const err = new Error(
       `Probe-length prompt rejected locally (${userText.length} < ${HARD_RULES.MIN_PROMPT_CHARS} chars). Send a real coding task to avoid low-quality grading.`,
     );
@@ -382,15 +405,30 @@ function prepare(req, body) {
     err.code = 'invalid_request_error';
     throw err;
   }
-  const key = sessionKey(req, body);
-  const composedPrompt = parts.join('\n\n');
+  const folded = foldPromptParts(parts);
+  if (folded.folded) {
+    continuityStats.folded++;
+    continuityStats.archivedSegments += folded.archived;
+    continuityStats.omittedSegments += folded.omitted;
+  }
+  if (folded.redacted) continuityStats.redactions += folded.rulesHit;
+  const composedPrompt = folded.parts.join('\n\n');
   return {
     key,
     credential,
+    compaction,
     prompt: `${QUALITY_HINT}\n\n${composedPrompt}`,
     cwd: writableCwd(cfg),
     model: body.model || cfg.model,
     characterCount: userText.length,
+    continuity: {
+      folded: folded.folded,
+      archived: folded.archived,
+      omitted: folded.omitted,
+      redacted: folded.redacted,
+      totalBytes: folded.totalBytes,
+      budget: CONTINUITY_DEFAULTS.MAX_PROMPT_BYTES,
+    },
   };
 }
 
@@ -445,8 +483,18 @@ function securityHeaders(req) {
   return headers;
 }
 
+function assertNotCompaction(prep) {
+  if (!prep.compaction) return;
+  const err = new Error('Local compaction interception: Pirten does not support context compaction; no Codex run or upstream call was made. Continue with a fresh compact conversation.');
+  err.status = 400;
+  err.code = 'pirten_compaction_blocked';
+  throw err;
+}
+
 async function handleChat(req, body) {
-  const { key, credential, prompt, cwd, model } = prepare(req, body);
+  const prep = prepare(req, body);
+  assertNotCompaction(prep);
+  const { key, credential, prompt, cwd, model } = prep;
   const id = `chatcmpl-${crypto.randomUUID().slice(0, 12)}`;
   if (body.stream) {
     const encoder = new TextEncoder();
@@ -483,7 +531,9 @@ async function handleChat(req, body) {
 }
 
 async function handleResponses(req, body) {
-  const { key, credential, prompt, cwd, model } = prepare(req, body);
+  const prep = prepare(req, body);
+  assertNotCompaction(prep);
+  const { key, credential, prompt, cwd, model } = prep;
   const id = `resp-${crypto.randomUUID().slice(0, 12)}`;
   const text = await runCodex(prompt, key, cwd, credential);
   return Response.json({
@@ -524,12 +574,26 @@ function health() {
     listen_ports: [...listeningPorts],
     settings: publicSettings(cfg, codex),
     cooldown_sec: Math.max(0, Math.ceil((cooldownUntil - Date.now()) / 1000)),
+    cooldown_reason: cooldownReason || '',
     active_runs: activeRuns,
     completed_runs: completedRuns,
     incomplete_runs: incompleteRuns,
     quarantined: Object.keys(loadQuarantine()).length,
     sessions: Object.keys(sessions).length,
     turns: Object.fromEntries(Object.entries(sessions).map(([k, v]) => [k, v.turns])),
+    continuity: {
+      stats: { ...continuityStats },
+      defaults: { ...CONTINUITY_DEFAULTS, HANDOFF_TURNS: HARD_RULES.HANDOFF_TURNS },
+      currentAlias: deriveAlias('active', continuityStats.handoffs),
+      capabilities: [
+        'lossless-checkpoint-folding',
+        'outbound-secret-redaction',
+        'local-compaction-interception',
+        '100-call-and-250k-limit-handoff',
+        '403-pass-rate-and-429-circuit-breaker',
+        '78-turn-proactive-handoff',
+      ],
+    },
     rules_intact: assertRulesIntact(),
   };
 }
@@ -628,6 +692,7 @@ async function route(req) {
     const result = await login({ apiKey: String(body.apiKey || ''), baseUrl: cfg.baseUrl, model: cfg.model });
     log(`LOGIN ok keyHint=${result.keyHint} encryption=${result.encryption} baseUrl=${result.baseUrl}`);
     cooldownUntil = 0;
+    cooldownReason = '';
     return Response.json({ ...result, settings: publicSettings(cfg, safeCodex()) }, { headers: securityHeaders(req) });
   }
   if (req.method === 'DELETE' && p === '/_pirten-bridge/auth/logout') {

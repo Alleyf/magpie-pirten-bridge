@@ -30,9 +30,29 @@ function renderAuth(d, health) {
       `版本 v${health.version} · 协议 ${health.protocol} · 仅监听 ${(health.listen_ports?.length ? health.listen_ports : [health.settings?.port]).map((p) => `127.0.0.1:${p}`).join(', ')}`,
       `Codex CLI: ${health.settings?.codexCli || '未发现'} (${health.settings?.codexSource || 'missing'})`,
       `活跃运行 ${health.active_runs} · 完成 ${health.completed_runs} · 残缺隔离 ${health.incomplete_runs}/${health.quarantined} · 会话 ${health.sessions}`,
-      `冷却 ${health.cooldown_sec}s · 硬规则完整性 ${health.rules_intact ? 'OK' : 'FAILED'}`,
+      `冷却 ${health.cooldown_sec}s${health.cooldown_reason ? ` (${health.cooldown_reason})` : ''} · 硬规则完整性 ${health.rules_intact ? 'OK' : 'FAILED'}`,
     ].join('\n');
+    const C = health.continuity;
+    if (C) {
+      const s = C.stats || {};
+      $('continuity').innerHTML = [
+        `无损 JSON 检查点折叠：早期对话按原文序列化，不摘要不改写；UTF-8 预算 ${C.defaults?.MAX_PROMPT_BYTES || 150000} 字节（低于上游 196608 字节上限）`,
+        `出站密钥脱敏：sk-/JWT/PEM/PAT/Bearer 等模式在拼装 prompt 前本地替换，不修改本地凭据`,
+        `压缩请求本地拦截：识别 compaction 请求直接返回 400，不消耗 Pirten 调用次数`,
+        `超限自动交接：100 次调用 / 250K 上下文 / 403 通过率暂停 / 429 限流分别触发新会话交接或熔断冷却`,
+        `${R_HANDOFF(C)} 轮主动交接 + 确定性会话别名派生（仅日志显示派生别名，不记录原始会话 ID）`,
+      ].map((x) => `<li>${x}</li>`).join('');
+      $('continuity-diag').textContent = [
+        `折叠 ${s.folded || 0} 次（归档 ${s.archivedSegments || 0} 段 / 预算裁剪 ${s.omittedSegments || 0} 段）· 脱敏命中 ${s.redactions || 0} 次`,
+        `压缩拦截 ${s.compactionBlocked || 0} 次 · 主动/超限交接 ${s.handoffs || 0} 次 · 上限处置 ${s.limitHandled || 0} 次`,
+        `当前派生别名 ${C.currentAlias || '—'} · 能力 ${(C.capabilities || []).length} 项`,
+      ].join('\n');
+    }
   }
+}
+
+function R_HANDOFF(C) {
+  return C?.defaults?.HANDOFF_TURNS || 78;
 }
 
 async function refresh() {

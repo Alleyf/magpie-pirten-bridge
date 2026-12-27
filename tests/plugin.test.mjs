@@ -132,6 +132,25 @@ describe('loopback login UI and API', () => {
     expect(probe.status).toBe(400);
     expect((await probe.json()).error.message).toContain('Probe-length');
 
+    // Fused protection: compaction is blocked locally before any Codex spawn or upstream call.
+    const compaction = await fetch(base + '/v1/responses', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'gpt-6.3-astra',
+        input: [{ role: 'user', content: 'You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM.' }],
+      }),
+    });
+    expect(compaction.status).toBe(400);
+    expect((await compaction.json()).error.type).toBe('pirten_compaction_blocked');
+    const fused = health.continuity;
+    expect(fused.capabilities.length).toBeGreaterThanOrEqual(6);
+    expect(fused.defaults.HANDOFF_TURNS).toBe(78);
+    expect(fused.defaults.MAX_PROMPT_BYTES).toBeLessThan(196608);
+    const healthAfter = await (await fetch(base + '/_pirten-bridge/health')).json();
+    expect(healthAfter.continuity.stats.compactionBlocked).toBeGreaterThanOrEqual(1);
+    expect(healthAfter.active_runs).toBe(0);
+
     const lo = await fetch(base + '/_pirten-bridge/auth/logout', { method: 'DELETE', headers: { origin: base } });
     expect(lo.status).toBe(200);
     expect((await (await fetch(base + '/_pirten-bridge/auth/status')).json()).authenticated).toBe(false);

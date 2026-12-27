@@ -88,13 +88,34 @@
 | `PIRTEN_API_KEY` | — | 备选密钥来源，建议改用人工登录 |
 | `PIRTEN_BASE_URL` | `https://api.pirten.com/v1` | API 地址 |
 
+## 与本机其他 Pirten 插件的分工与融合（v1.1.0）
+
+三个插件处于**不同数据路径**，不是简单叠加：
+
+| 插件 | 数据路径 | 职责 |
+|---|---|---|
+| `magpie-pirten-bridge`（本插件） | Magpie → 本机 4399/4499 → 官方 Codex CLI → Pirten | 人工登录、DPAPI 凭据保管、Codex 真实执行、长对话质量硬规则 |
+| `magpie-pirten-continuation` | Magpie 内置 `pirten` provider → 网关 middleware → 本地 18886 Responses 中继 | 100 次调用会话别名轮换、90 轮无损检查点折叠、图片缓存转换 |
+| `magpie-plugin-gateways` | Magpie 网关进程 middleware + 11 个站点 provider | 多网关登录/签到/额度、Pirten 压缩请求改道、通过率暂停冷却、Codex 交接钩子 |
+
+v1.1.0 已把前两者中**与 Pirten 长会话直接相关、且在 Codex CLI 路径上真正生效**的算法内化到 `lib/continuity.mjs`：
+
+- **无损 JSON 检查点折叠**：按 UTF-8 字节预算（默认 150,000 字节，低于上游 196,608 字节上限）把早期对话原文序列化归档，不摘要、不改写；最近上下文与最新用户轮逐字保留。
+- **出站密钥脱敏**：`sk-`、JWT、PEM 私钥、PAT、AWS/AWS-like key、`Bearer` 等在本地拼装 prompt 前替换，不触碰本机加密凭据。
+- **压缩请求本地拦截**：识别 `CONTEXT CHECKPOINT COMPACTION` / `request_kind: "compaction"` 等请求，直接返回 `400 pirten_compaction_blocked`，不启动 Codex、不消耗 Pirten 调用次数。
+- **上限分类与自动交接**：统一识别 100 次调用、250K 上下文、单轮 196608 字节、403 通过率暂停与 429 限流，按类别触发新会话交接或熔断冷却；配合既有 78 轮主动交接与残缺线程隔离。
+- **确定性会话别名派生**：仅用于日志与交接溯源（FNV-1a），不记录原始会话 ID。
+- **页面一体化展示**：登录设置页新增「融合的长会话续跑与保护」面板，展示折叠/脱敏/拦截/交接计数与冷却原因，仍不发起任何探测或对话请求。
+
+保留为独立插件的能力（不强行塞入本插件以免冲突）：11 个其他网关的网页登录/每日签到/额度窗口/多账号池/NewAPI 聚合，以及只作用于 Magpie 内置 `pirten` provider 的 18886 Responses 中继与 `session_id` 别名轮换。
+
 ## 开发与测试
 
 ```bash
 npm test          # 或 bun test
 ```
 
-测试覆盖：人工登录校验与凭据加密/脱敏、跨源拒绝、未登录阻断、短提示拒绝、硬规则冻结与源码无密钥扫描。
+测试覆盖（17/17）：人工登录校验与凭据加密/脱敏、跨源拒绝、未登录阻断、短提示拒绝、硬规则冻结与源码无密钥扫描、无损检查点折叠、压缩请求本地拦截、上游上限分类与确定性会话别名。
 
 ## 许可
 
