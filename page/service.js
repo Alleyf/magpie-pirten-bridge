@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id);
 // The per-server token authorizes local settings/login calls from that frame.
 const TOKEN = document.querySelector('meta[name="bridge-token"]')?.content || '';
 const headers = (extra = {}) => ({ ...extra, 'x-bridge-token': TOKEN });
+let authenticated = false;
 const setMsg = (id, text, kind = '') => {
   const el = $(id);
   el.textContent = text;
@@ -10,6 +11,7 @@ const setMsg = (id, text, kind = '') => {
 };
 
 function renderAuth(d, health) {
+  authenticated = Boolean(d.authenticated);
   const badge = $('auth-badge');
   badge.textContent = d.authenticated ? '已登录' : '未登录 · 请先人工登录';
   badge.className = 'badge ' + (d.authenticated ? 'ok' : 'err');
@@ -83,25 +85,57 @@ async function refresh() {
 
 $('login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  setMsg('login-msg', '正在向 Pirten 校验 API Key…');
+  const apiKey = $('api-key').value.trim();
+  const baseUrl = $('base-url').value.trim();
+  const consoleUrl = $('console-url').value.trim();
+  if (!apiKey) {
+    setMsg('login-msg', authenticated
+      ? '当前已登录（本机凭据不回显）。要重新校验或换账号，请粘贴新的 Pirten API Key 后再点「登录并验证」；要清除凭据请先点「退出登录」。'
+      : '请先粘贴你在 Pirten 控制台创建的 API Key，再点「登录并验证」。', 'err');
+    $('api-key').focus();
+    return;
+  }
+  if (apiKey.length < 16 || /\s/.test(apiKey)) {
+    setMsg('login-msg', 'API Key 格式不正确：至少 16 位且不能包含空白字符，请从 Pirten 控制台重新完整复制。', 'err');
+    return;
+  }
+  if (baseUrl && !/^https?:\/\//i.test(baseUrl)) {
+    setMsg('login-msg', 'API 地址格式不正确，应以 http:// 或 https:// 开头。', 'err');
+    return;
+  }
+  if (consoleUrl && !/^https?:\/\//i.test(consoleUrl)) {
+    setMsg('login-msg', '控制台地址格式不正确，应以 http:// 或 https:// 开头。', 'err');
+    return;
+  }
+  const btn = $('login-submit');
+  btn.disabled = true;
+  btn.textContent = '正在校验…';
+  setMsg('login-msg', '正在向 Pirten 校验 API Key…（最多等待 12 秒）');
   try {
     const res = await fetch('/_pirten-bridge/auth/login', {
       method: 'POST',
       headers: headers({ 'content-type': 'application/json' }),
       body: JSON.stringify({
-        apiKey: $('api-key').value.trim(),
-        baseUrl: $('base-url').value.trim(),
+        apiKey,
+        baseUrl,
         model: $('model').value.trim(),
-        consoleUrl: $('console-url').value.trim(),
+        consoleUrl,
       }),
     });
-    const d = await res.json();
+    let d = {};
+    try { d = await res.json(); } catch { throw new Error(`HTTP ${res.status}`); }
     if (!res.ok) throw new Error(d?.error?.message || `HTTP ${res.status}`);
     $('api-key').value = '';
     setMsg('login-msg', `登录成功：${d.keyHint}（${d.encryption === 'dpapi' ? 'DPAPI 加密' : '私有文件'}），可用模型 ${d.models.length} 个。`, 'ok');
     await refresh();
   } catch (err) {
-    setMsg('login-msg', '登录失败：' + err.message, 'err');
+    const detail = /Failed to fetch|NetworkError|Load failed/i.test(err.message)
+      ? '无法连接本机桥接服务或请求被浏览器拦截，请刷新插件页（必要时重启 Magpie）后重试'
+      : err.message;
+    setMsg('login-msg', '登录失败：' + detail, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '登录并验证';
   }
 });
 

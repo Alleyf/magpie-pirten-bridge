@@ -24,9 +24,9 @@
       <li>把密钥粘贴到下方并点「登录并验证」；本服务会先向 <code>/v1/models</code> 校验有效性，再保存到本机凭据库。</li>
       <li>登录成功后即可在 Magpie 中正常使用；换机器或换账号只需重新登录一次。</li>
     </ol>
-    <form id="login-form" autocomplete="off">
+    <form id="login-form" autocomplete="off" novalidate>
       <label>API Key
-        <input id="api-key" name="apiKey" type="password" placeholder="粘贴 Pirten API Key（仅提交一次，不会回显）" autocomplete="off" spellcheck="false" required>
+        <input id="api-key" name="apiKey" type="password" placeholder="粘贴 Pirten API Key（仅提交一次，不会回显）" autocomplete="off" spellcheck="false">
       </label>
       <div class="row">
         <label>API 地址 <input id="base-url" name="baseUrl" type="url" spellcheck="false"></label>
@@ -36,7 +36,7 @@
         <label>控制台地址（可选，便于打开） <input id="console-url" name="consoleUrl" type="url" placeholder="https://…"></label>
       </div>
       <div class="actions">
-        <button type="submit" class="primary">登录并验证</button>
+        <button type="submit" class="primary" id="login-submit">登录并验证</button>
         <button type="button" id="open-console">打开控制台</button>
         <button type="button" id="logout" class="ghost">退出登录</button>
       </div>

@@ -30,7 +30,7 @@ import {
 } from '../lib/continuity.mjs';
 
 const PROTOCOL = 2;
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const PKG_ROOT = join(import.meta.dir, '..');
 const PAGE_DIR = join(PKG_ROOT, 'page');
 
