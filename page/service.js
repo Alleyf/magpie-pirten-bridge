@@ -47,6 +47,9 @@ function renderAuth(d, health) {
         `压缩拦截 ${s.compactionBlocked || 0} 次 · 主动/超限交接 ${s.handoffs || 0} 次 · 上限处置 ${s.limitHandled || 0} 次`,
         `当前派生别名 ${C.currentAlias || '—'} · 能力 ${(C.capabilities || []).length} 项`,
       ].join('\n');
+    } else {
+      $('continuity').innerHTML = '<li>当前宿主进程仍运行旧版服务；在 Magpie 插件页点「保存」或重启 Magpie 后，本面板将自动显示融合保护状态。</li>';
+      $('continuity-diag').textContent = '等待插件重载…';
     }
   }
 }
