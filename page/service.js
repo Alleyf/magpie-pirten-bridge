@@ -30,6 +30,7 @@ function renderAuth(d, health) {
   if (health) {
     $('diag').textContent = [
       `版本 v${health.version} · 协议 ${health.protocol} · 仅监听 ${(health.listen_ports?.length ? health.listen_ports : [health.settings?.port]).map((p) => `127.0.0.1:${p}`).join(', ')}`,
+      `端口 ${health.auto_port === 'auto-selected' ? '自动避让冲突' : '声明端口'}（清单 ${health.declared_port ?? '—'}${health.port_file?.port ? ` · port.json=${health.port_file.port}` : ''}）`,
       `Codex CLI: ${health.settings?.codexCli || '未发现'} (${health.settings?.codexSource || 'missing'})`,
       `活跃运行 ${health.active_runs} · 完成 ${health.completed_runs} · 残缺隔离 ${health.incomplete_runs}/${health.quarantined} · 会话 ${health.sessions}`,
       `冷却 ${health.cooldown_sec}s${health.cooldown_reason ? ` (${health.cooldown_reason})` : ''} · 硬规则完整性 ${health.rules_intact ? 'OK' : 'FAILED'}`,

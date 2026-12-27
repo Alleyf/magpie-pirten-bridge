@@ -55,8 +55,8 @@
     setTimeout(() => {
       if (!message) return;
       message.textContent = chinese
-        ? `未能打开本地登录服务（127.0.0.1:${port}）。请确认插件服务已启动，然后点击“重试”。`
-        : `Could not open the local sign-in service (127.0.0.1:${port}). Make sure the plugin service is running, then select Retry.`;
+        ? `未能打开本地登录服务（127.0.0.1:${port}）。服务会自动避开占用端口并更新清单；请在 Magpie 插件页点“保存”或重启 Magpie，然后点击“重试”。`
+        : `Could not open the local sign-in service (127.0.0.1:${port}). The service auto-selects a free port; save or restart Magpie, then select Retry.`;
       if (retry) retry.hidden = false;
     }, 5000);
   }

@@ -28,11 +28,18 @@ import {
   CONTINUITY_DEFAULTS, foldPromptParts, isCompactionRequest,
   classifyUpstreamLimit, deriveAlias,
 } from '../lib/continuity.mjs';
+import {
+  probeBridge, autoPortCandidates, readPortFile, writePortFile,
+  readManifestPorts, syncManifestPort,
+} from '../lib/ports.mjs';
 
 const PROTOCOL = 2;
-const VERSION = '1.1.1';
+const VERSION = '1.1.2';
 const PKG_ROOT = join(import.meta.dir, '..');
 const PAGE_DIR = join(PKG_ROOT, 'page');
+const DECLARED_PORT = Number(process.env.MAGPIE_PIRTEN_BRIDGE_DECLARED_PORT || readManifestPorts(PKG_ROOT).declared);
+const AUTO_MIN = Number(process.env.MAGPIE_PIRTEN_BRIDGE_AUTO_MIN || 4399);
+const AUTO_MAX = Number(process.env.MAGPIE_PIRTEN_BRIDGE_AUTO_MAX || 4469);
 
 const P = paths();
 let cfg = loadConfig();
@@ -572,6 +579,9 @@ function health() {
     configuration: 'manual-login-local-codex-cli',
     auth: { ...authStatus(cfg), keyHint: authStatus(cfg).keyHint },
     listen_ports: [...listeningPorts],
+    declared_port: DECLARED_PORT,
+    auto_port: listeningPorts.has(DECLARED_PORT) ? 'declared' : 'auto-selected',
+    port_file: readPortFile(P.dir),
     settings: publicSettings(cfg, codex),
     cooldown_sec: Math.max(0, Math.ceil((cooldownUntil - Date.now()) / 1000)),
     cooldown_reason: cooldownReason || '',
@@ -740,28 +750,80 @@ export async function start(opts = {}) {
   if (server) return server;
   assertRulesIntact();
   quarantineStaleOnBoot();
-  const port = Number(opts.port ?? cfg.port ?? process.env.MAGPIE_PIRTEN_BRIDGE_PORT ?? DEFAULT_PORT);
-  cfg.port = port;
-  // The Magpie plugin page declares its own service port in package.json, which
-  // can differ from the saved port or the host's explicit option. Always listen
-  // on the declared loopback port as well so the sandboxed iframe lands on a
-  // live service on the first hop. Port 0 (ephemeral, used by tests) binds only
-  // the requested ephemeral port.
-  const manifest = readJson(join(PKG_ROOT, 'package.json'), {}) || {};
-  const declared = Number(manifest?.magpie?.page?.service?.port ?? manifest?.magpie?.options?.port ?? DEFAULT_PORT);
-  const candidates = port === 0 ? [port] : [port, declared];
-  const ports = [...new Set(candidates)].filter((p) => Number.isInteger(p) && p >= 0 && p < 65536);
-  for (const p of ports) {
+  const preferred = Number(opts.port ?? cfg.port ?? process.env.MAGPIE_PIRTEN_BRIDGE_PORT ?? DEFAULT_PORT);
+  const declared = DECLARED_PORT;
+  const ephemeral = preferred === 0;
+
+  // 1) Reuse an already-running bridge instance on the preferred/declared ports.
+  //    Magpie often spawns a second plugin-host while the old one is still
+  //    alive; probing prevents "no loopback port could be bound" failures.
+  if (!ephemeral) {
+    const portFile = readPortFile(P.dir);
+    const probePorts = [...new Set([
+      portFile?.port,
+      ...(Array.isArray(portFile?.ports) ? portFile.ports : []),
+      declared,
+      preferred,
+    ].filter((p) => Number.isInteger(Number(p)) && Number(p) > 0).map(Number))];
+    for (const p of probePorts) {
+      const alive = await probeBridge(p);
+      if (!alive || !Array.isArray(alive.listen_ports) || !alive.listen_ports.length) continue;
+      if (alive.version !== VERSION) {
+        log(`auto reuse skipped: 127.0.0.1:${p} runs v${alive.version}, current v${VERSION}`);
+        continue;
+      }
+      for (const lp of alive.listen_ports) {
+        const n = Number(lp);
+        if (Number.isInteger(n) && n > 0) listeningPorts.add(n);
+      }
+      cfg.port = listeningPorts.has(declared) ? declared : Number(alive.listen_ports[0]);
+      log(`auto reused live bridge on 127.0.0.1:${p} ports=${[...listeningPorts].join(',')} v${alive.version}`);
+      server = { port: cfg.port, reused: true, stop() {} };
+      return server;
+    }
+  }
+
+  // 2) Keep the declared page port first so the Magpie iframe lands on the live
+  //    service on the first hop. If it is occupied by another program, scan
+  //    forward to the next free loopback ports automatically.
+  const candidates = ephemeral ? [0] : autoPortCandidates({ preferred, declared, min: AUTO_MIN, max: AUTO_MAX });
+  const desired = ephemeral ? 1 : 2;
+  let declaredBound = false;
+  for (const p of candidates) {
+    if (listeningPorts.size >= desired) break;
     try {
       const s = Bun.serve({ hostname: '127.0.0.1', port: p, fetch: fetchHandler });
       if (!server) server = s;
       listeningPorts.add(s.port);
+      if (s.port === declared) declaredBound = true;
       log(`listening on 127.0.0.1:${s.port} v${VERSION} dataDir=${P.dir}`);
+      if (!ephemeral && (declaredBound || listeningPorts.has(preferred)) && listeningPorts.size >= desired) break;
     } catch (e) {
-      log(`bind skipped 127.0.0.1:${p}: ${String(e?.message || e).slice(0, 160)}`);
+      log(`auto-bind skipped 127.0.0.1:${p}: ${String(e?.message || e).slice(0, 140)}`);
     }
   }
-  if (!server) throw new Error('no loopback port could be bound');
+
+  // 3) Last-resort fallback: let the OS pick a free ephemeral port.
+  if (!server) {
+    server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: fetchHandler });
+    listeningPorts.add(server.port);
+    log(`auto fallback ephemeral 127.0.0.1:${server.port} v${VERSION}`);
+  }
+
+  const mainPort = listeningPorts.has(declared) ? declared
+    : (listeningPorts.has(preferred) ? preferred : server.port);
+  cfg.port = mainPort;
+  writePortFile(P.dir, {
+    app: APP,
+    port: mainPort,
+    ports: [...listeningPorts],
+    declared,
+    version: VERSION,
+    ts: new Date().toISOString(),
+  });
+  if (!declaredBound && mainPort !== declared && syncManifestPort(PKG_ROOT, mainPort, declared)) {
+    log(`auto port conflict on declared ${declared}; switched to ${mainPort}, plugin manifest updated`);
+  }
   return server;
 }
 
